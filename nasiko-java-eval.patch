@@ -1,0 +1,362 @@
+diff --git a/cli/src/commands/eval/build.rs b/cli/src/commands/eval/build.rs
+index 5fb53c3..b1925d6 100644
+--- a/cli/src/commands/eval/build.rs
++++ b/cli/src/commands/eval/build.rs
+@@ -24,7 +24,7 @@ pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
+         .iter()
+         .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
+     let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
+-        .context("only Cargo (Rust) repositories are supported so far")?;
++        .context("no supported evaluation configuration was found")?;
+     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
+     store.save_spec(&slug, &spec)?;
+     Ok(spec)
+@@ -116,7 +116,11 @@ fn build_task(
+         .as_deref()
+         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
+     let repo = Repo::open(Path::new(repo_path))?;
+-    let scope = test_scope(&repo, task)?;
++    let scope = if spec.language == spec::Language::Rust {
++        test_scope(&repo, task)?
++    } else {
++        Vec::new()
++    };
+     let env_tag = images::env_image_tag(&spec);
+     if !containers.image_exists(&env_tag)? {
+         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
+diff --git a/cli/src/commands/eval/harvest.rs b/cli/src/commands/eval/harvest.rs
+index 4036d9d..2de4c44 100644
+--- a/cli/src/commands/eval/harvest.rs
++++ b/cli/src/commands/eval/harvest.rs
+@@ -177,7 +177,11 @@ fn save_task(
+     linked: harvest::Linked,
+ ) -> Result<Option<String>> {
+     let (base, gold) = (linked.first().parent.clone(), linked.last().sha.clone());
+-    let mut split = harvest::split(&repo.diff(&base, &gold)?)?;
++    let spec = store.load_spec(&repo.slug())?.or_else(|| {
++        let root = repo.root_files(&base).ok()?;
++        nasiko_evals::spec::propose(&repo.full_name(), &root, None)
++    });
++    let mut split = harvest::split_for_spec(&repo.diff(&base, &gold)?, spec.as_ref())?;
+     let mut versions = BTreeMap::new();
+     for path in harvest::inline_test_paths(&split) {
+         versions.insert(
+@@ -189,7 +193,7 @@ fn save_task(
+         );
+     }
+     harvest::split_inline_rust_tests(&mut split, &versions)?;
+-    if !harvest::has_tests(&split) {
++    if !harvest::has_tests_for_spec(&split, spec.as_ref()) {
+         return Ok(None);
+     }
+     let task = harvest::draft_task(&repo.full_name(), &linked, split);
+diff --git a/docs/EVALS.md b/docs/EVALS.md
+index e448271..fb13cce 100644
+--- a/docs/EVALS.md
++++ b/docs/EVALS.md
+@@ -44,7 +44,27 @@ heartbeat, and a job whose server stopped is taken over.
+   with a price in the router's price book: a model the router cannot price stops at the
+   preflight rather than producing a guessed cost. The attempt runs on the config's own model,
+   pinned, so neither tier routing nor a fallback stands in for it.
+-* Only Claude Code sessions and Cargo (Rust) repositories, so far.
++* Dataset harvesting supports Claude Code sessions. Projects can use Cargo (Rust) or
++  the Java host tests described below.
++
++### Java host tests for Android projects
++
++Commit an `eval-jvm-sources.txt` file at the repository root before recording tasks.
++It is a `javac` argument file listing the repository-relative paths of the Java files
++that compile without Android APIs or external dependencies. A repository that also
++has a root `Cargo.toml` defaults to Cargo.
++
++Place runnable tests in `tests/jvm/<package>/<Name>Test.java`, with directories matching
++the Java package. Each class must have a `public static void main(String[] args)` and
++throw on failure. Nasiko uses JDK 21 to compile for Java 8, runs each test class with
++assertions enabled, and tracks one outcome per class. Helpers can live under
++`tests/jvm/` too. Model edits to that directory are dropped before grading.
++
++Record a real fix and its new regression tests in the same commit. The base revision
++must already have the source list and compile. Tests should exercise production
++logic called by the app, passing in simulated Android values as needed. This setup
++covers Java logic that runs on the host JVM. Instrumented Android tests, emulators,
++APK builds and signing need a separate setup.
+ 
+ ### A local model served by llama-server
+ 
+diff --git a/evals/src/harvest.rs b/evals/src/harvest.rs
+index f4fce9e..68141e6 100644
+--- a/evals/src/harvest.rs
++++ b/evals/src/harvest.rs
+@@ -20,6 +20,7 @@ use crate::diff::{self, DiffError, FileDiff, SplitPatch, TestPathRules};
+ use crate::instance::{self, NasikoExtras, OriginalRun, TaskInstance, TaskStatus, TestSource};
+ use crate::link::{self, CommitFacts, LinkDecision, LinkScore};
+ use crate::session::SessionRecord;
++use crate::spec::{EnvSpec, Language};
+ use crate::{patch, rust_tests};
+ 
+ /// What happened to one session.
+@@ -189,6 +190,29 @@ pub fn split(full_diff: &str) -> Result<SplitPatch, DiffError> {
+     ))
+ }
+ 
++/// Split an eval diff using the test paths from the repository's environment.
++pub fn split_for_spec(full_diff: &str, spec: Option<&EnvSpec>) -> Result<SplitPatch, DiffError> {
++    let Some(spec) = spec else {
++        return split(full_diff);
++    };
++    Ok(diff::split_tests(
++        diff::parse_unified(full_diff)?,
++        &TestPathRules::from_globs(&spec.test_paths),
++    ))
++}
++
++/// Check that the test patch changes a runnable test for this environment.
++pub fn has_tests_for_spec(split: &SplitPatch, spec: Option<&EnvSpec>) -> bool {
++    if spec.is_some_and(|spec| spec.language == Language::Java) {
++        return split.test.iter().any(|file| {
++            file.new_path
++                .as_deref()
++                .is_some_and(|path| path.ends_with("Test.java"))
++        });
++    }
++    has_tests(split)
++}
++
+ /// Gold Rust files whose base and gold text [`split_inline_rust_tests`] needs.
+ pub fn inline_test_paths(split: &SplitPatch) -> Vec<String> {
+     split
+diff --git a/evals/src/spec.rs b/evals/src/spec.rs
+index 9fddc29..5767968 100644
+--- a/evals/src/spec.rs
++++ b/evals/src/spec.rs
+@@ -41,6 +41,7 @@ pub struct EnvSpec {
+ #[serde(rename_all = "lowercase")]
+ pub enum Language {
+     Rust,
++    Java,
+ }
+ 
+ /// Default Rust toolchain image when the repo pins none. Debian 13 (trixie), not 12: prebuilt
+@@ -52,7 +53,23 @@ pub const DEFAULT_RUST_IMAGE: &str = "rust:1-trixie";
+ /// `rust-toolchain.toml` / `rust-toolchain` when present. `None` for unsupported repos.
+ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Option<EnvSpec> {
+     if !root_files.iter().any(|f| f == "Cargo.toml") {
+-        return None;
++        return root_files
++            .iter()
++            .any(|f| f == "eval-jvm-sources.txt")
++            .then(|| EnvSpec {
++                repo: repo.to_string(),
++                language: Language::Java,
++                toolchain_image: "eclipse-temurin:21-jdk-jammy".into(),
++                system_packages: vec![],
++                setup: vec![],
++                build_cmd: JAVA_BUILD.into(),
++                test_cmd: JAVA_TEST.into(),
++                test_paths: vec!["tests/jvm/**".into()],
++                log_parser: LogParserKind::Java,
++                timeout_secs: 120,
++                memory_mib: DEFAULT_MEMORY_MIB,
++                local_path: None,
++            });
+     }
+     let image = toolchain
+         .and_then(rust_channel)
+@@ -86,6 +103,30 @@ pub fn propose(repo: &str, root_files: &[String], toolchain: Option<&str>) -> Op
+     })
+ }
+ 
++// The manifest lists only production sources that can compile on the host JVM.
++// Each test class lives below its package path and exits nonzero on failure.
++const JAVA_BUILD: &str = concat!(
++    "bash -c 'rm -rf /tmp/nasiko-jvm-classes && mkdir -p /tmp/nasiko-jvm-classes && ",
++    "shopt -s globstar nullglob && tests=(tests/jvm/**/*.java) && ",
++    r#"javac --release 8 -proc:none -d /tmp/nasiko-jvm-classes @eval-jvm-sources.txt "${tests[@]}"'"#,
++);
++
++const JAVA_TEST: &str = r#"(shopt -s globstar nullglob
++status=0
++for file in tests/jvm/**/*Test.java; do
++    name=${file#tests/jvm/}
++    name=${name%.java}
++    name=${name//\//.}
++    if java -ea -cp /tmp/nasiko-jvm-classes "$name" >/dev/null 2>&1; then
++        printf 'NASIKO_JAVA_TEST %s PASS\n' "$name"
++    else
++        printf 'NASIKO_JAVA_TEST %s FAIL\n' "$name"
++        status=1
++    fi
++done
++exit "$status"
++)"#;
++
+ /// A build container's memory limit unless the spec says otherwise.
+ pub const DEFAULT_MEMORY_MIB: u32 = 6144;
+ 
+@@ -231,6 +272,24 @@ pub fn eval_script(spec: &EnvSpec, scope: &[String]) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn java_spec_separates_production_code_and_runnable_tests() {
++        use crate::harvest::{has_tests_for_spec, split_for_spec};
++
++        let marker = "eval-jvm-sources.txt".into();
++        let spec = propose("o/r", &[marker], None).expect("java");
++        assert_eq!(spec.language, Language::Java);
++        let production = crate::patch::diff_texts("src/App.java", None, "class App {}\n");
++        let helper = crate::patch::diff_texts("tests/jvm/Helper.java", None, "class Helper {}\n");
++        let test = crate::patch::diff_texts("tests/jvm/AppTest.java", None, "class AppTest {}\n");
++        let helper_only = split_for_spec(&helper, Some(&spec)).unwrap();
++        assert!(!has_tests_for_spec(&helper_only, Some(&spec)));
++        let split = split_for_spec(&(production + &helper + &test), Some(&spec)).unwrap();
++        assert!(has_tests_for_spec(&split, Some(&spec)));
++        assert_eq!(split.gold.len(), 1);
++        assert_eq!(split.test.len(), 2);
++    }
++
+     fn owned(path: &str, package: &str, manifest: &str, in_tests: bool) -> OwnedFile {
+         OwnedFile {
+             path: path.into(),
+diff --git a/evals/src/testlog.rs b/evals/src/testlog.rs
+index 34b5e55..3bb0cb7 100644
+--- a/evals/src/testlog.rs
++++ b/evals/src/testlog.rs
+@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
+ #[serde(rename_all = "lowercase")]
+ pub enum LogParserKind {
+     Cargo,
++    Java,
+ }
+ 
+ impl LogParserKind {
+@@ -17,6 +18,7 @@ impl LogParserKind {
+     pub fn swebench_name(self) -> &'static str {
+         match self {
+             LogParserKind::Cargo => "parse_log_cargo",
++            LogParserKind::Java => "parse_log_nasiko_java",
+         }
+     }
+ }
+@@ -36,6 +38,18 @@ pub type TestResults = BTreeMap<String, TestStatus>;
+ pub fn parse(kind: LogParserKind, output: &str) -> TestResults {
+     match kind {
+         LogParserKind::Cargo => parse_cargo(output),
++        LogParserKind::Java => output
++            .lines()
++            .filter_map(|line| {
++                let (name, verdict) = line.strip_prefix("NASIKO_JAVA_TEST ")?.split_once(' ')?;
++                let status = match verdict.trim_end() {
++                    "PASS" => TestStatus::Passed,
++                    "FAIL" => TestStatus::Failed,
++                    _ => return None,
++                };
++                Some((name.to_string(), status))
++            })
++            .collect(),
+     }
+ }
+ 
+@@ -82,6 +96,17 @@ fn binary_name(running: &str) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn reads_java_class_outcomes() {
++        let results = parse(
++            LogParserKind::Java,
++            "unrelated output\nNASIKO_JAVA_TEST app.FirstTest PASS\nNASIKO_JAVA_TEST app.SecondTest FAIL\n",
++        );
++        assert_eq!(results.len(), 2);
++        assert_eq!(results["app.FirstTest"], TestStatus::Passed);
++        assert_eq!(results["app.SecondTest"], TestStatus::Failed);
++    }
++
+     const OUT: &str = "   Compiling x v0.1.0
+      Running unittests src/lib.rs (target/debug/deps/nasiko_compress-0f1e2d3c)
+ 
+diff --git a/server/src/evals/build.rs b/server/src/evals/build.rs
+index e1903d2..38f63e6 100644
+--- a/server/src/evals/build.rs
++++ b/server/src/evals/build.rs
+@@ -42,7 +42,12 @@ pub async fn run(state: &AppState, job: &Job) -> Result<()> {
+         Ok(forge) => forge,
+         Err(refusal) => bail!("the repository cannot be read: {}", refusal.code()),
+     };
+-    let Some(scope) = test_scope(&forge, &task).await? else {
++    let scope = if spec.language == spec::Language::Rust {
++        test_scope(&forge, &task).await?
++    } else {
++        Some(Vec::new())
++    };
++    let Some(scope) = scope else {
+         task.x_nasiko.status = TaskStatus::Rejected;
+         task.x_nasiko.reject_reason =
+             Some("build: no Cargo package owns the task's files, so it has no tests to run".into());
+diff --git a/server/src/evals/harvest.rs b/server/src/evals/harvest.rs
+index 09f3824..dba251c 100644
+--- a/server/src/evals/harvest.rs
++++ b/server/src/evals/harvest.rs
+@@ -101,8 +101,6 @@ async fn harvest_session(
+         .get(&repo)
+         .and_then(Option::as_ref)
+         .ok_or_else(|| skipped("repo_not_accessible"))?;
+-    ensure_spec(state, user, forge).await?;
+-
+     let mut ids = Vec::new();
+     let mut skips = Vec::new();
+     for linked in link_session(forge, &session, &placed, &roots, &edited).await? {
+@@ -136,7 +134,10 @@ async fn draft_and_insert(
+         return Err(skipped(Outcome::NoMatch.label()));
+     }
+     let gold = linked.last().sha.clone();
+-    let mut split = harvest::split(&forge.diff(&base, &gold).await?).context("unreadable diff")?;
++    ensure_spec(state, user, forge, &base).await?;
++    let spec = store::spec(db, user, &forge.repo).await?;
++    let mut split = harvest::split_for_spec(&forge.diff(&base, &gold).await?, spec.as_ref())
++        .context("unreadable diff")?;
+     let mut versions = BTreeMap::new();
+     for path in harvest::inline_test_paths(&split) {
+         versions.insert(
+@@ -148,7 +149,7 @@ async fn draft_and_insert(
+         );
+     }
+     harvest::split_inline_rust_tests(&mut split, &versions).context("unreadable diff")?;
+-    if !harvest::has_tests(&split) {
++    if !harvest::has_tests_for_spec(&split, spec.as_ref()) {
+         return Err(skipped(Outcome::NoTests.label()));
+     }
+     let mut task = harvest::draft_task(&forge.repo, linked, split);
+@@ -157,11 +158,10 @@ async fn draft_and_insert(
+     }
+     let commits: Vec<&nasiko_evals::CommitFacts> = linked.commits.iter().collect();
+     let source = TaskSource::new(session, &linked.slice, &commits);
+-    let spec = store::spec(db, user, &forge.repo).await?;
+     let stage = if spec.is_none() {
+         task.x_nasiko.status = TaskStatus::Rejected;
+         task.x_nasiko.reject_reason =
+-            Some("unsupported: only Cargo (Rust) repositories can be built so far".into());
++            Some("unsupported: no supported evaluation configuration was found".into());
+         "done"
+     } else if dataset.rewriter_config_id.is_some() {
+         "rewrite"
+@@ -210,16 +210,15 @@ async fn link_session(
+ 
+ /// Proposes the repository's build and test settings the first time one of its sessions is
+ /// harvested; a person may edit them (`PUT /api/evals/specs/...`).
+-async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge) -> Result<()> {
++async fn ensure_spec(state: &AppState, user: uuid::Uuid, forge: &Forge, base: &str) -> Result<()> {
+     if store::spec(&state.db, user, &forge.repo).await?.is_some() {
+         return Ok(());
+     }
+-    let head = forge.default_branch.as_str();
+-    let root = forge.root_files(head).await?;
++    let root = forge.root_files(base).await?;
+     let mut toolchain = None;
+     for name in ["rust-toolchain.toml", "rust-toolchain"] {
+         if root.iter().any(|f| f == name) {
+-            toolchain = forge.file_at(head, name).await?;
++            toolchain = forge.file_at(base, name).await?;
+             break;
+         }
+     }
